@@ -60,7 +60,7 @@ This is a straight-to-the-point browser console script that lets me post the sam
 ## Requirements
 - Be logged into Steam in a web browser (not the desktop client).
 - Open the Friends list page on steamcommunity.com.
-- The page needs a valid logged-in session (so `g_sessionID` exists).
+- The page needs a valid logged-in session (the script reads `g_sessionID`, or the `sessionid` cookie if that global isn't visible).
 
 ## How it works (in short)
 - The script injects a small in-page panel.
@@ -91,6 +91,11 @@ This is a straight-to-the-point browser console script that lets me post the sam
 - The panel uses a delay value in milliseconds (default: 6000ms).
 - This is conservative to reduce the chance of temporary blocks or errors.
 - If I'm posting to a lot of friends, it will take a while. That's intentional and safer.
+- If Steam replies that I'm "posting too frequently", the script doesn't burn through the rest of the list:
+  - it keeps the same friend at the front of the queue and waits (2 min, then 4, 8, 15 max) before retrying,
+  - it doubles the per-comment delay (up to 60s) and updates the delay box to match,
+  - after 4 retries on the same friend it pauses itself; hit resume when ready.
+- Pause/resume keeps the delay: resuming waits out whatever was left of the gap instead of posting immediately.
 
 ## Where the UI gets added
 - Injected right after the element with id `manage_friends`.
@@ -103,8 +108,9 @@ This is a straight-to-the-point browser console script that lets me post the sam
   - Make sure I'm on the Friends page in a logged-in session (so `g_sessionID` exists).
   - Reload the page and try again.
 - Errors show up in the log as "Error" or "Failed"
-  - Usually network hiccups or temporary rate limiting.
-  - Wait and retry. The delay helps, but Steam can still throttle.
+  - Usually network hiccups. Rate limiting is handled separately (see above) and shows up as "rate limited" lines.
+- Extension: every post fails with "missing steam session id"
+  - Make sure you've reloaded the unpacked extension after updating; the manifest now runs the script in the page context (`"world": "MAIN"`, Chrome 111+).
 - My message doesn't personalize
   - Check that `%s` is included exactly as `%s` (lowercase s).
   - Some names may include spaces or special chars; that's fine.

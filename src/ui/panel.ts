@@ -464,6 +464,23 @@ export function mount_panel(bindings: panel_bindings): panel_handle {
         successEl.textContent = String(p.success);
         failedEl.textContent = String(p.failed);
       },
+      on_rate_limited: (info) => {
+        // keep the input in step so resume doesn't undo the slower delay
+        delayEl.value = String(info.delay_ms);
+
+        if (info.action === "retrying") {
+          const mins = Math.round((info.wait_ms / 60000) * 10) / 10;
+          log_line({
+            status: "fail",
+            message: `rate limited on ${info.target.display_name} (attempt ${info.attempt}) - retrying in ${mins} min, delay now ${info.delay_ms}ms`
+          });
+        } else {
+          log_line({
+            status: "fail",
+            message: `still rate limited on ${info.target.display_name} after ${info.attempt - 1} retries - paused. resume when ready.`
+          });
+        }
+      },
       on_item_result: (item) => {
         const link = `https://steamcommunity.com/profiles/${item.target.steam_id}`;
         if (item.status === "success") {
