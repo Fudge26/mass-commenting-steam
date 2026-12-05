@@ -5,21 +5,43 @@
   var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
 
   // src/core/comment_runner.ts
+  var default_runner_config = {
+    backoff_base_ms: 2 * 60 * 1e3,
+    backoff_max_ms: 15 * 60 * 1e3,
+    max_rate_limit_retries: 4,
+    max_delay_ms: 60 * 1e3
+  };
   var comment_runner = class {
-    constructor(post_comment2, events = {}) {
+    constructor(post_comment2, events = {}, config = {}) {
       this.post_comment = post_comment2;
       this.events = events;
       __publicField(this, "state", "idle");
       __publicField(this, "queue", []);
       __publicField(this, "index", 0);
       __publicField(this, "timeout_id", null);
+      /**
+       * bumped on every start/stop. a request that finishes after its run was
+       * replaced is ignored, so it can't skip an item or skew the new counts.
+       */
+      __publicField(this, "run_id", 0);
       __publicField(this, "in_flight", false);
+      /** a newer run asked to begin while an older request was still in flight */
+      __publicField(this, "pending_start", false);
+      __publicField(this, "delay_ms", 0);
+      /** earliest time the next post may go out (respected across pause/resume) */
+      __publicField(this, "next_at", 0);
+      __publicField(this, "rate_limit_attempts", 0);
       __publicField(this, "processed", 0);
       __publicField(this, "success", 0);
       __publicField(this, "failed", 0);
+      __publicField(this, "config");
+      this.config = { ...default_runner_config, ...config };
     }
     get_state() {
       return this.state;
+    }
+    get_delay_ms() {
+      return this.delay_ms;
     }
     get_progress() {
       return {
@@ -35,6 +57,7 @@
         return;
       }
       this.clear_timer();
+      this.run_id += 1;
       this.queue = targets.map((t) => ({
         target: t,
         message: message_template.replaceAll("%s", t.display_name)
@@ -43,8 +66,11 @@
       this.processed = 0;
       this.success = 0;
       this.failed = 0;
+      this.delay_ms = delay_ms;
+      this.next_at = 0;
+      this.rate_limit_attempts = 0;
       this.set_state("running");
-      void this.run_next({ delay_ms });
+      void this.run_next(this.run_id);
     }
     pause() {
       if (this.state !== "running") {
@@ -57,13 +83,19 @@
       if (this.state !== "paused") {
         return;
       }
+      this.delay_ms = options.delay_ms;
       this.set_state("running");
-      void this.run_next(options);
+      if (this.in_flight) {
+        return;
+      }
+      this.schedule(Math.max(0, this.next_at - Date.now()));
     }
     stop() {
       if (this.state === "idle" || this.state === "done") {
         return;
       }
+      this.run_id += 1;
+      this.pending_start = false;
       this.set_state("stopped");
       this.clear_timer();
       this.queue = [];
@@ -78,6 +110,14 @@
         this.timeout_id = null;
       }
     }
+    schedule(wait_ms) {
+      this.clear_timer();
+      const run_id = this.run_id;
+      this.timeout_id = globalThis.setTimeout(() => {
+        this.timeout_id = null;
+        void this.run_next(run_id);
+      }, wait_ms);
+    }
     emit_progress(current) {
       this.events.on_progress?.({
         total: this.queue.length,
@@ -87,11 +127,12 @@
         current
       });
     }
-    async run_next(options) {
-      if (this.state !== "running") {
+    async run_next(run_id) {
+      if (this.state !== "running" || run_id !== this.run_id) {
         return;
       }
       if (this.in_flight) {
+        this.pending_start = true;
         return;
       }
       const item = this.queue[this.index];
@@ -102,8 +143,28 @@
       }
       this.emit_progress(item.target);
       this.in_flight = true;
-      const result = await this.post_comment(item.target, item.message);
+      let result;
+      try {
+        result = await this.post_comment(item.target, item.message);
+      } catch (err) {
+        result = {
+          ok: false,
+          error_message: err instanceof Error ? err.message : "unexpected error"
+        };
+      }
       this.in_flight = false;
+      if (run_id !== this.run_id) {
+        if (this.pending_start && this.state === "running") {
+          this.pending_start = false;
+          this.schedule(this.delay_ms);
+        }
+        return;
+      }
+      if (!result.ok && result.rate_limited) {
+        this.handle_rate_limit(item.target);
+        return;
+      }
+      this.rate_limit_attempts = 0;
       this.processed += 1;
       if (result.ok) {
         this.success += 1;
@@ -121,13 +182,46 @@
       }
       this.index += 1;
       this.emit_progress();
+      this.next_at = Date.now() + this.delay_ms;
       if (this.state !== "running") {
         return;
       }
-      this.timeout_id = globalThis.setTimeout(() => {
-        this.timeout_id = null;
-        void this.run_next(options);
-      }, options.delay_ms);
+      this.schedule(this.delay_ms);
+    }
+    /** keeps the current friend at the head of the queue and backs off */
+    handle_rate_limit(target) {
+      this.rate_limit_attempts += 1;
+      const attempt = this.rate_limit_attempts;
+      this.delay_ms = Math.min(this.delay_ms * 2, this.config.max_delay_ms);
+      if (attempt > this.config.max_rate_limit_retries) {
+        this.rate_limit_attempts = 0;
+        this.next_at = Date.now();
+        this.events.on_rate_limited?.({
+          action: "paused",
+          target,
+          attempt,
+          delay_ms: this.delay_ms
+        });
+        if (this.state === "running") {
+          this.set_state("paused");
+        }
+        return;
+      }
+      const wait_ms = Math.min(
+        this.config.backoff_base_ms * 2 ** (attempt - 1),
+        this.config.backoff_max_ms
+      );
+      this.next_at = Date.now() + wait_ms;
+      this.events.on_rate_limited?.({
+        action: "retrying",
+        target,
+        attempt,
+        wait_ms,
+        delay_ms: this.delay_ms
+      });
+      if (this.state === "running") {
+        this.schedule(wait_ms);
+      }
     }
   };
 
@@ -151,19 +245,46 @@
   }
 
   // src/steam/steam_api.ts
-  function get_session_id() {
-    const maybe = globalThis.g_sessionID;
+  function read_cookie(cookie_string, name) {
+    for (const part of cookie_string.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq < 0) {
+        continue;
+      }
+      if (part.slice(0, eq).trim() !== name) {
+        continue;
+      }
+      const raw = part.slice(eq + 1).trim();
+      try {
+        return decodeURIComponent(raw) || null;
+      } catch {
+        return raw || null;
+      }
+    }
+    return null;
+  }
+  function get_session_id(sources = {}) {
+    const page_globals = sources.page_globals ?? globalThis;
+    const maybe = page_globals.g_sessionID;
     if (typeof maybe === "string" && maybe.trim().length > 0) {
       return maybe;
     }
-    return null;
+    const cookie = sources.cookie ?? (typeof document !== "undefined" ? document.cookie : "");
+    return read_cookie(cookie, "sessionid");
+  }
+  var rate_limit_pattern = /too frequently|too many|rate limit/i;
+  function is_rate_limit_error(params) {
+    if (params.status === 429) {
+      return true;
+    }
+    return rate_limit_pattern.test(params.error_message ?? "");
   }
   async function post_comment(params) {
     const sessionid = get_session_id();
     if (!sessionid) {
       return {
         ok: false,
-        error_message: "missing g_sessionID (are you logged in on the friends page?)"
+        error_message: "missing steam session id (are you logged in on the friends page?)"
       };
     }
     const url = `https://steamcommunity.com/comment/Profile/post/${params.steam_id}/-1/`;
@@ -186,7 +307,11 @@
       return { ok: false, error_message: "network error" };
     }
     if (!response.ok) {
-      return { ok: false, error_message: `http ${response.status}` };
+      return {
+        ok: false,
+        error_message: `http ${response.status}`,
+        rate_limited: is_rate_limit_error({ status: response.status })
+      };
     }
     let data;
     try {
@@ -197,7 +322,12 @@
     if (data.success) {
       return { ok: true };
     }
-    return { ok: false, error_message: data.error ?? "unknown error" };
+    const error_message = data.error ?? "unknown error";
+    return {
+      ok: false,
+      error_message,
+      rate_limited: is_rate_limit_error({ error_message })
+    };
   }
   var steam_post_comment = async (target, message) => post_comment({ steam_id: target.steam_id, message });
   function try_enable_friend_selection() {
@@ -665,6 +795,21 @@
           progressEl.textContent = `${p.processed}/${p.total}`;
           successEl.textContent = String(p.success);
           failedEl.textContent = String(p.failed);
+        },
+        on_rate_limited: (info) => {
+          delayEl.value = String(info.delay_ms);
+          if (info.action === "retrying") {
+            const mins = Math.round(info.wait_ms / 6e4 * 10) / 10;
+            log_line({
+              status: "fail",
+              message: `rate limited on ${info.target.display_name} (attempt ${info.attempt}) - retrying in ${mins} min, delay now ${info.delay_ms}ms`
+            });
+          } else {
+            log_line({
+              status: "fail",
+              message: `still rate limited on ${info.target.display_name} after ${info.attempt - 1} retries - paused. resume when ready.`
+            });
+          }
         },
         on_item_result: (item) => {
           const link = `https://steamcommunity.com/profiles/${item.target.steam_id}`;

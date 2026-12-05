@@ -9,8 +9,11 @@
         "https://steamcommunity.com/*/friends*",
         "https://steamcommunity.com/profiles/*/friends*"
       ],
-      "js": ["content-script.js"],
-      "run_at": "document_idle"
+      "js": [
+        "content-script.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
     }
   ]
 }
