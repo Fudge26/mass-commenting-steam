@@ -62,14 +62,14 @@ This is a straight-to-the-point browser console script that lets me post the sam
 - Open the Friends list page on steamcommunity.com.
 - The page needs a valid logged-in session (so `g_sessionID` exists).
 
-## How it works (in short)
+## How it works
 - The script injects a small in-page panel.
 - I type a message (optional `%s` for friend name), select friends using Steam's selection UI, and click start.
 - It reads selected friend tiles (`.selected`), grabs each friend's SteamID, and posts to `https://steamcommunity.com/comment/Profile/post/<steamid>/-1/` with the active `g_sessionID`.
 - It delays each request to avoid hammering.
 - It updates a per-friend log plus progress counters.
 
-## Step-by-step (my flow)
+## Step-by-step
 1. Open Steam in a web browser and go to my Friends page.
 2. Open DevTools → Console.
 3. Open `mass-script.js` from this repo and copy all code.
